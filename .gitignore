@@ -34,3 +34,6 @@ dist/
 
 # Claude output related directory.
 Claude outputs/
+
+# OpenIdea related directory.
+.openidea/
