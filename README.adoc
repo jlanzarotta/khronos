@@ -115,7 +115,10 @@ round_to_minutes: 15 <9>
 week_start: Sunday <10>
 show_by_day_totals: true <11>
 split_work_from_break_time: false <12>
-favorites: <13>
+target_hours_per_day: 0 <13>
+target_hours_per_week: 0 <14>
+check_long_entry_hours: 4 <15>
+favorites: <16>
   - favorite: general+training
   - favorite: general+product development
   - favorite: general+personal time
@@ -135,7 +138,12 @@ favorites: <13>
 <10> The day used to indicate the start of the week.  Some companies' weeks start on Saturday, some on Sunday.  This allows you to change that start day to fit your needs.  The default is `Sunday`.
 <11> Should a daily total be shown for each day when rendering the "by day" report.  Default is `true`.
 <12> Indicates if work and break time should be split into separate values during reports or not.  The default is `false`.
-<13> The list of favorites.
+<13> The number of hours you aim to work each day.  When set, `status` and single-day reports show how much is left.  Default is `0`, which turns it off.
+<14> The number of hours you aim to work each week.  When set, `hello`, `status`, and the `--current-week` and `--previous-week` reports show how much is left.  Default is `0`, which turns it off.
+<15> The `check` command reports any entry longer than this many hours.  Default is `4`.  Set it to `0` to turn that check off.
+<16> The list of favorites.
+
+NOTE: The `push:` section is only needed if you push entries to Jira.  See <<push>>.
 
 == Date/Time
 
@@ -235,6 +243,8 @@ Please enter the number of the favorite; otherwise, [Return] to quit. > 0
 
 In this example, the user chose project/task 0.
 
+TIP: In the interactive list, press `/` and start typing to filter the favorites by project+task, alias, or description.  Press `Enter` to pick the highlighted favorite or `Esc` to clear the filter.
+
 If the configuration option `require_note:` is set to `true`, Khronos will prompt the user to enter a note.  Otherwise, a note is not required.
 
 [source, shell]
@@ -313,6 +323,17 @@ You are about to add this entry
 Continue? Y/N (yes/no)? >
 ----
 
+Instead of a number, you can give the favorite's alias, its full project+task, or any part of it that matches only one favorite.  This keeps working when you reorder your favorites.
+
+[source, shell]
+----
+$ k add --favorite train
+$ k add --favorite "general+product development"
+$ k add --favorite product
+----
+
+If the text matches more than one favorite, Khronos lists the matches and adds nothing.
+
 The previous command tells Khronos that you just finished working on the favorite referenced by the number '0'.  If we look in our _.khronos.yaml_ file for the '0' favorite, we find that it references the 'project1+task1' combination.  With that, 'project1+task1' would be automatically logged as being completed.
 
 TIP: Configuring and using favorites helps improve consistency as well as improves speed of entering frequently used project/task combinations.
@@ -329,6 +350,26 @@ If you choose `no`...
 [source, shell]
 ----
 Nothing added.
+----
+
+==== alias
+
+An optional short `alias` can be added to a favorite, so that you can type `--favorite train` instead of a number.
+
+[source,properties]
+----
+favorites:
+  - favorite: general+training
+    alias: train
+----
+
+==== ticket
+
+The `--ticket` option associates the new entry with a Jira ticket, so that it can be pushed with the <<push>> command.  It overrides any ticket configured on the favorite.
+
+[source, shell]
+----
+$ k add khronos+programming --ticket KHRONOS-42
 ----
 
 ==== description
@@ -394,6 +435,10 @@ You are prompted to modify each of the entry's properties and then asked to vali
 
 IMPORTANT: The Date/Time must be in ISO8601 format. https://en.wikipedia.org/wiki/ISO_8601
 
+To remove a note, enter `-` at the note prompt.  To record more than one task, separate the tasks with commas, for example `programming, documentation`.
+
+If the entry, or the entry right after it, was already pushed to Jira, Khronos lists them and offers to update their Jira worklogs to match.  If you changed the ticket, the old worklog is removed and the entry is pushed to the new ticket by the next <<push>>.  Entries pushed by versions of Khronos older than this one did not record their worklog id, so their worklogs must be fixed in Jira by hand.
+
 [source, shell]
 ----
 $ k amend
@@ -421,7 +466,7 @@ Commit these changes? (Y/N (yes/no))
 
 ==== date
 
-Using this option, you are shown a list of all the entries for specified date. The date *MUST* be in `YYYY-MM-DD` format.  You are then given the opportunity to choose the entry you would like to amend, just like when specifying `today`.
+Using this option, you are shown a list of all the entries for specified date. The date can be in `YYYY-MM-DD` format or natural language, for example `yesterday` or `last friday`.  You are then given the opportunity to choose the entry you would like to amend, just like when specifying `today`.
 
 === backup
 
@@ -468,6 +513,58 @@ Continue? Y/N (yes/no) > y
 ----
 
 The previous command tells Khronos that you just finished your lunch break.
+
+=== check
+
+The `check` command looks for common problems in your entries.  By default it checks the last 30 days; use `--from` and `--to` to check a different range.
+
+It reports:
+
+* days that have entries but no `hello`, and days that have only a `hello`
+* entries recorded before the day's `hello`
+* entries recorded at the same time as the entry before them
+* entries longer than `check_long_entry_hours`, which usually means an `add` was forgotten
+* entries in the future
+* property rows whose entry no longer exists.  Use `--fix` to delete them.
+
+[source, shell]
+----
+$ k check
++------------+---------+----------------------------------+--------------+
+| DATE       | TIME    | ISSUE                            | PROJECT+TASK |
++------------+---------+----------------------------------+--------------+
+| 2026-12-08 | 03:00pm | Entry lasted 6 hours             | proj+long    |
+| 2026-12-09 | 10:00am | No hello for this day            | break        |
++------------+---------+----------------------------------+--------------+
+
+2 problem(s) found. Use 'amend --date' or 'delete --date' to fix them.
+----
+
+=== completion
+
+The `completion` command prints a shell completion script.  Once it is loaded, pressing `Tab` completes project+task values for `add`, favorites for `add --favorite`, and projects, tasks, and tickets for `report --project`, `--task`, and `--ticket`.
+
+For PowerShell, add this line to your profile:
+
+[source, shell]
+----
+khronos completion powershell | Out-String | Invoke-Expression
+----
+
+Run `khronos completion --help` for bash, zsh, and fish.
+
+=== delete
+
+The `delete` command deletes a single entry, by default the most recent one.  Use `--today` or `--date` to pick the entry from a list.
+
+[source, shell]
+----
+$ k delete
+$ k delete --today
+$ k delete --date yesterday
+----
+
+If the entry was pushed to Jira, Khronos offers to delete its worklog too.  The time of a deleted entry becomes part of the entry after it, so if that entry was pushed, Khronos offers to update its worklog.
 
 === edit
 
@@ -567,6 +664,37 @@ All 639 entries would have been nuked.
 
 $ ls -l
 .a---  58 KB Tue 2025-02-18 08:25:48 PM . khronos_archive_20250218202548.csv.gz
+----
+
+[[push]]
+=== push
+
+The `push` command pushes every entry that has a ticket and has not been pushed yet to Jira.  See <<push_configuration>> for the configuration it needs.
+
+[source, shell]
+----
+$ k push --dry-run
+$ k push
+----
+
+`--dry-run` shows what would be pushed without contacting Jira.  `--no-rounding` pushes the unrounded durations.
+
+Each worklog starts when the work started, which is the entry's time minus its duration.  If one entry fails, for example because the ticket does not exist, the remaining entries are still pushed, and a summary shows the result of each one.  Fix the problem and run `push` again to retry the failed entries.
+
+Jira does not accept worklogs shorter than 1 minute.  Entries that round to less than that are marked as skipped instead of pushed, and show `Skipped` in the report.  If a skipped entry is later amended or stretched, it is pushed again by the next `push`.
+
+=== status
+
+The `status` command shows the last entry, how long ago it was recorded, and how much time has been logged today and this week.  If `target_hours_per_day` or `target_hours_per_week` is set, it also shows how much is left.
+
+[source, shell]
+----
+$ k status
+Last entry: Project[proj]  Task[coding]  Date[2026-12-14T11:00:00-05:00]
+Since last entry: 1 hour 12 minutes not logged yet
+Today: 3 hours worked
+This week: 22 hours 15 minutes worked
+Weekly Target: 22 hours 15 minutes of 40 hours (17 hours 45 minutes remaining)
 ----
 
 === show
@@ -760,7 +888,7 @@ $ k report --last-entry
 
 ===== --from
 
-By specifying the option `--from` _date_, this tells Khronos you would like the report to start from this specific date.
+By specifying the option `--from` _date_, this tells Khronos you would like the report to start from this specific date.  The date can be in `YYYY-MM-DD` format or natural language, for example `last monday`.  Without `--to`, the report runs through today.
 
 [source, shell]
 ----
@@ -769,11 +897,12 @@ $ k report --from 2019-03-02
 
 ===== --to
 
-By specifying the option `--to` _date_, this tells Khronos you would like the report to end at this specific date.
+By specifying the option `--to` _date_, this tells Khronos you would like the report to end at this specific date, including that whole day.  It requires `--from`.
 
 [source, shell]
 ----
-$ k report --to 2019-03-02
+$ k report --from 2019-03-01 --to 2019-03-02
+$ k report --from "last monday" --to yesterday
 ----
 
 ===== --today
@@ -796,7 +925,7 @@ $ k report --yesterday
 
 ===== --date
 
-By specifying the option `--date`, this tells Khronos you would like the report specifically for the given date. The date MUST be in the following format `YYYY-mm-dd`.
+By specifying the option `--date`, this tells Khronos you would like the report specifically for the given date. The date can be in `YYYY-mm-dd` format or natural language, for example `last friday`.
 
 [source, shell]
 ----
@@ -812,6 +941,35 @@ By specifying the option `--project`, this tells Khronos you would like the repo
 $ k report --project foobar
 ----
 
+===== --month
+
+By specifying the option `--month`, this tells Khronos you would like a report for the current month's activities.  `--previous-month` reports on the previous month.
+
+[source, shell]
+----
+$ k report --month
+$ k report --previous-month
+----
+
+===== --last
+
+By specifying the option `--last` _days_, this tells Khronos you would like a report for the last number of days, including today.
+
+[source, shell]
+----
+$ k report --last 7
+----
+
+===== --task and --ticket
+
+These options work like `--project`, but report only the entries with the given task or Jira ticket.  The project, task, and ticket filters ignore case and can be combined.
+
+[source, shell]
+----
+$ k report --current-week --task coding
+$ k report --month --ticket KHRONOS-42
+----
+
 ===== --no-rounding
 
 By specifying the option `--no-rounding`, this tells Khronos you would like all the durations to be their original, unrounded values.  This option is good if you have durations that are less than the value you have configured for rounding.
@@ -824,20 +982,31 @@ $ k report --previous-week --no-rounding
 
 ==== --export type
 
-By specifying the option `--export`, this tells Khronos you would like to export the report to one of three types: CSV, HTML, and Markdown.  The default is CSV.
+By specifying the option `--export`, this tells Khronos you would like to export the report to one of four types: CSV, HTML, Markdown, and JSON.
 
 [source, shell]
 ----
 $ k report --current-week --export --type csv
 $ k report --previous-week --export --type html
 $ k report --export --type md
+$ k report --month --export --type json --output month.json
 ----
 
-These commands will create a unique report file with the extension associated with the type you specified.  CSV produces a file ending in .csv, HTML produces a file ending in .html, and MD produces a file ending in .md.
+These commands will create a unique report file with the extension associated with the type you specified.  CSV produces a file ending in .csv, HTML produces a file ending in .html, MD produces a file ending in .md, and JSON produces a file ending in .json.
 
+CSV, HTML, and Markdown export each report table.  JSON exports the report's entries once, with their start, end, duration in seconds, rounded duration, project, tasks, note, ticket, and pushed time.
+
+Use `--output` _file_ to choose the file name, or `--output -` to write to standard output so the export can be piped to another program.  The report itself is printed to standard error, so it does not mix with the export.
+
+[source, shell]
+----
+$ k report --today --export --type json --output - | jq ".[].project"
+----
+
+[[push_configuration]]
 ==== push
 
-By specifying the `--push` option, you tell Khronos that you want to push any unpushed entry's duration and note to the associated Jira Ticket's worklog.
+By specifying the `--push` option, you tell Khronos that you want to push any unpushed entry in the report to the associated Jira Ticket's worklog.  To push every unpushed entry, whatever its date, use the <<push>> command.
 
 In order to be able to push entries to Jira, you must first add several extra configuration elements to your _.khronos.yaml_ configuration file.
 

@@ -78,9 +78,9 @@ func runAmend(cmd *cobra.Command, _ []string) {
 		var entries []models.Entry
 
 		if today {
-			entries = db.GetEntriesForToday(*carbon.Now().StartOfDay(), *carbon.Now().EndOfDay())
+			entries = db.GetEntriesBetween(localDayRange(localNow()))
 		} else {
-			entries = db.GetEntriesForToday(*carbon.Parse(givenDate).StartOfDay(), *carbon.Parse(givenDate).EndOfDay())
+			entries = db.GetEntriesBetween(localDayRange(mustParseDate(constants.FLAG_DATE, givenDate)))
 		}
 
 		if len(entries) == 0 {
@@ -119,7 +119,7 @@ func runAmend(cmd *cobra.Command, _ []string) {
 		newTask = prompt(constants.TASK_NORMAL_CASE, entry.GetTasksAsString())
 	}
 
-	newNote := prompt(constants.NOTE_NORMAL_CASE, entry.Note)
+	newNote := promptClearable(constants.NOTE_NORMAL_CASE, entry.Note)
 
 	// If there was an TICKET, prompt to change it.
 	var newTicket string = constants.EMPTY
@@ -166,18 +166,50 @@ func runAmend(cmd *cobra.Command, _ []string) {
 		e.Project = newProject
 		e.Note = newNote
 		e.EntryDatetime = carbon.Parse(newEntryDatetime).ToIso8601String()
-		e.AddEntryProperty(constants.TASK, newTask)
+
+		// Multiple tasks are shown joined with ", ", so split them back apart.
+		for _, task := range strings.Split(newTask, ",") {
+			if task = strings.TrimSpace(task); len(task) > 0 {
+				e.AddEntryProperty(constants.TASK, task)
+			}
+		}
 
 		if len(newTicket) > 0 {
 			e.AddEntryProperty(constants.TICKET, newTicket)
 		}
 
+		// The entries after the old and the new date/time both change duration.
+		var affected []int64 = affectedUids(db, entry)
+
 		db.UpdateEntry(e)
+		if len(newNote) == 0 && len(entry.Note) > 0 {
+			db.UpdateEntryNote(e.Uid, constants.EMPTY)
+		}
 
 		log.Printf("%s\n", color.GreenString("Entry amended."))
+
+		reviewPushedChanges(db, append(affected, affectedUids(db, db.GetEntry(e.Uid))...))
 	} else {
 		log.Printf("%s\n", color.YellowString("Entry NOT amended."))
 	}
+}
+
+// promptClearable is prompt for a value that may be emptied by entering "-".
+func promptClearable(label string, value string) string {
+	fmt.Printf("Enter %s (empty for no change, %s to clear) ["+value+"] > ", label, constants.CLEAR_VALUE)
+
+	s, _ := readLine(stdinReader)
+	s = strings.TrimSpace(s)
+
+	if s == constants.EMPTY {
+		return value
+	}
+
+	if s == constants.CLEAR_VALUE {
+		return constants.EMPTY
+	}
+
+	return s
 }
 
 func prompt(label string, value string) string {

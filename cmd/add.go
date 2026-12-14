@@ -45,7 +45,6 @@ import (
 	"github.com/ijt/go-anytime"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	"gopkg.in/yaml.v3"
 
 	"khronos/internal/database"
 	"khronos/internal/models"
@@ -62,42 +61,25 @@ var addCmd = &cobra.Command{
 	},
 }
 
-var favorite int
-
+// getFavorite returns the favorite with the given 0-based index.
 func getFavorite(index int) Favorite {
-	if index < 0 {
-		log.Fatalf("%s: Favorite must be >= 1.\n", color.RedString(constants.FATAL_NORMAL_CASE))
-		os.Exit(1)
-	}
+	var favs []Favorite = loadFavorites()
 
-	data, err := os.ReadFile(viper.ConfigFileUsed())
-	if err != nil {
-		log.Fatalf("%s: Error reading configuration file[%s]. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), viper.ConfigFileUsed(), err.Error())
-		os.Exit(1)
-	}
-
-	var config Configuration
-
-	err = yaml.Unmarshal(data, &config)
-	if err != nil {
-		log.Fatalf("%s: Error unmarshalling configuration file[%s]. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), viper.ConfigFileUsed(), err.Error())
-		os.Exit(1)
-	}
-
-	if index >= len(config.Favorites) {
+	if index < 0 || index >= len(favs) {
 		// Report the index 1-based to match the --favorite flag.
 		log.Fatalf("%s: Favorite[%d] not found in configuration file[%s].\n", color.RedString(constants.FATAL_NORMAL_CASE), index+1, viper.ConfigFileUsed())
 		os.Exit(1)
 	}
 
-	return config.Favorites[index]
+	return favs[index]
 }
 
 func init() {
 	// Here you will define your flags and configuration settings.
 	addCmd.Flags().StringVarP(&at, constants.AT, constants.EMPTY, constants.EMPTY, constants.NATURAL_LANGUAGE_DESCRIPTION)
 	addCmd.Flags().StringVarP(&note, constants.NOTE, constants.EMPTY, constants.EMPTY, constants.NOTE_DESCRIPTION)
-	addCmd.Flags().IntVarP(&favorite, constants.FAVORITE, constants.EMPTY, -999, "Use the specified Favorite")
+	addCmd.Flags().String(constants.FAVORITE, constants.EMPTY, "Use the specified favorite, by number, alias, or name")
+	addCmd.Flags().String(constants.FLAG_TICKET, constants.EMPTY, constants.TICKET_DESCRIPTION)
 	rootCmd.AddCommand(addCmd)
 }
 
@@ -138,11 +120,17 @@ func runAdd(cmd *cobra.Command, args []string) {
 	var ticket string = constants.EMPTY
 	var requiredNote bool = false
 
-	favorite, _ := cmd.Flags().GetInt(constants.FAVORITE)
+	favorite, _ := cmd.Flags().GetString(constants.FAVORITE)
+	ticketFlag, _ := cmd.Flags().GetString(constants.FLAG_TICKET)
 
-	if favorite != -999 {
-		// The --favorite flag is 1-based; getFavorite is 0-based.
-		var fav Favorite = getFavorite(favorite - 1)
+	if !stringUtils.IsBlank(favorite) {
+		index, err := resolveFavorite(favorite, loadFavorites())
+		if err != nil {
+			log.Fatalf("%s: %s in configuration file[%s].\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error(), viper.ConfigFileUsed())
+			os.Exit(1)
+		}
+
+		var fav Favorite = getFavorite(index)
 		projectTask = fav.Favorite
 		description = fav.Description
 		ticket = fav.Ticket
@@ -178,6 +166,10 @@ func runAdd(cmd *cobra.Command, args []string) {
 			ticket = fav.Ticket
 			requiredNote = fav.RequireNote
 		}
+	}
+
+	if !stringUtils.IsBlank(ticketFlag) {
+		ticket = strings.TrimSpace(ticketFlag)
 	}
 
 	// Split the project/task into pieces.

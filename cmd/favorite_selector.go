@@ -31,12 +31,10 @@ POSSIBILITY OF SUCH DAMAGE.
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
-
-	"khronos/constants"
-	"khronos/internal/jira"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -46,40 +44,64 @@ import (
 )
 
 // favoriteSelectorModel renders the favorites as a go-pretty table and lets the
-// user move a cursor, jump to a row by number, and select.
+// user move a cursor, jump to a row by number, filter by typing, and select.
 type favoriteSelectorModel struct {
-	favs             []Favorite
-	descriptionFound bool
-	ticketFound      bool
+	favs    []Favorite
+	columns favoriteColumns
 
-	cursor   int
-	numBuf   string // accumulates typed digits for jump-to-row
-	chosen   int    // selected index, or -1 if none
-	quitting bool
+	visible   []int  // indexes into favs that match the filter
+	cursor    int    // position within visible
+	numBuf    string // accumulates typed digits for jump-to-row
+	filter    string
+	filtering bool
+	chosen    int // selected index into favs, or -1 if none
+	quitting  bool
 
 	caption string // action text, e.g. "Select a favorite to add"
 	config  string // config file path, shown in the help line
 }
 
 func newFavoriteSelectorModel(caption, config string, favs []Favorite) favoriteSelectorModel {
-	var descriptionFound, ticketFound bool
-	for _, f := range favs {
-		if len(f.Ticket) > 0 {
-			ticketFound = true
+	m := favoriteSelectorModel{
+		favs:    favs,
+		columns: newFavoriteColumns(favs),
+		chosen:  -1,
+		caption: caption,
+		config:  config,
+	}
+	m.applyFilter()
+	return m
+}
+
+// favoriteMatches reports whether the favorite's text, alias or description
+// contains the filter, ignoring case.
+func favoriteMatches(f Favorite, filter string) bool {
+	filter = strings.ToLower(strings.TrimSpace(filter))
+	if filter == "" {
+		return true
+	}
+
+	for _, value := range []string{f.Favorite, f.Alias, f.Description} {
+		if strings.Contains(strings.ToLower(value), filter) {
+			return true
 		}
-		if len(f.Description) > 0 {
-			descriptionFound = true
+	}
+	return false
+}
+
+func (m *favoriteSelectorModel) applyFilter() {
+	m.visible = m.visible[:0]
+	for i, f := range m.favs {
+		if favoriteMatches(f, m.filter) {
+			m.visible = append(m.visible, i)
 		}
 	}
 
-	return favoriteSelectorModel{
-		favs:             favs,
-		descriptionFound: descriptionFound,
-		ticketFound:      ticketFound,
-		cursor:           0,
-		chosen:           -1,
-		caption:          caption,
-		config:           config,
+	if m.cursor >= len(m.visible) {
+		m.cursor = len(m.visible) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
 	}
 }
 
@@ -87,21 +109,7 @@ func newFavoriteSelectorModel(caption, config string, favs []Favorite) favoriteS
 // column layout as showFavoritesTable.
 func (m favoriteSelectorModel) renderTable() string {
 	t := table.NewWriter()
-
-	var requiredNoteColumn int
-	if m.descriptionFound && m.ticketFound {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.DESCRIPTION, constants.URL, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 5
-	} else if m.descriptionFound {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.DESCRIPTION, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 4
-	} else if m.ticketFound {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.URL, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 4
-	} else {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 3
-	}
+	t.AppendHeader(m.columns.header())
 
 	style := table.StyleDefault
 	style.Format.Header = text.FormatUpper
@@ -109,27 +117,21 @@ func (m favoriteSelectorModel) renderTable() string {
 
 	t.SetColumnConfigs([]table.ColumnConfig{
 		{Number: 1, WidthMin: 3, WidthMax: 3},
-		{Number: requiredNoteColumn, WidthMin: 13, WidthMax: 13},
+		{Number: m.columns.requireNoteColumn(), WidthMin: 13, WidthMax: 13},
 	})
 
-	for i, f := range m.favs {
-		num := i + 1
-		if m.descriptionFound && m.ticketFound {
-			t.AppendRow(table.Row{num, f.Favorite, f.Description, jira.FormatJiraUrl(jira.JiraBrowseTicketUrl, f.Ticket), f.RequireNote})
-		} else if m.descriptionFound {
-			t.AppendRow(table.Row{num, f.Favorite, f.Description, f.RequireNote})
-		} else if m.ticketFound {
-			t.AppendRow(table.Row{num, f.Favorite, jira.FormatJiraUrl(jira.JiraBrowseTicketUrl, f.Ticket), f.RequireNote})
-		} else {
-			t.AppendRow(table.Row{num, f.Favorite, f.RequireNote})
-		}
+	for _, i := range m.visible {
+		t.AppendRow(m.columns.row(i+1, m.favs[i]))
 	}
 
-	// The "#" column is 1-based while the cursor is 0-based.
-	cursor := m.cursor
+	// The "#" column is 1-based while the indexes are 0-based.
+	var highlighted int = -1
+	if len(m.visible) > 0 {
+		highlighted = m.visible[m.cursor] + 1
+	}
 	t.SetRowPainter(func(row table.Row) text.Colors {
 		if len(row) > 0 {
-			if num, ok := row[0].(int); ok && num == cursor+1 {
+			if num, ok := row[0].(int); ok && num == highlighted {
 				return text.Colors{text.BgBlue, text.FgHiWhite}
 			}
 		}
@@ -142,50 +144,102 @@ func (m favoriteSelectorModel) renderTable() string {
 func (m favoriteSelectorModel) Init() tea.Cmd { return nil }
 
 func (m favoriteSelectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "ctrl+c", "q", "esc":
-			m.quitting = true
-			return m, tea.Quit
+	key, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
 
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-			return m, nil
+	switch key.String() {
+	case "ctrl+c":
+		m.quitting = true
+		return m, tea.Quit
 
-		case "down", "j":
-			if m.cursor < len(m.favs)-1 {
-				m.cursor++
-			}
-			return m, nil
+	case "up":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+		return m, nil
 
-		case "enter":
-			if m.numBuf != "" {
-				// Typed row numbers are 1-based.
-				if n, err := strconv.Atoi(m.numBuf); err == nil {
-					if n >= 1 && n <= len(m.favs) {
-						m.cursor = n - 1
+	case "down":
+		if m.cursor < len(m.visible)-1 {
+			m.cursor++
+		}
+		return m, nil
+
+	case "enter":
+		if m.numBuf != "" {
+			// Typed row numbers are 1-based and refer to the full list.
+			if n, err := strconv.Atoi(m.numBuf); err == nil {
+				for pos, i := range m.visible {
+					if i == n-1 {
+						m.cursor = pos
 					}
 				}
-				m.numBuf = ""
-				return m, nil
 			}
-			m.chosen = m.cursor
-			m.quitting = true
-			return m, tea.Quit
-
-		case "backspace":
-			if m.numBuf != "" {
-				m.numBuf = m.numBuf[:len(m.numBuf)-1]
-			}
-			return m, nil
-
-		case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
-			m.numBuf += msg.String()
+			m.numBuf = ""
 			return m, nil
 		}
+		if len(m.visible) == 0 {
+			return m, nil
+		}
+		m.chosen = m.visible[m.cursor]
+		m.quitting = true
+		return m, tea.Quit
+
+	case "backspace":
+		if m.filtering && m.filter != "" {
+			m.filter = m.filter[:len(m.filter)-1]
+			m.applyFilter()
+		} else if m.numBuf != "" {
+			m.numBuf = m.numBuf[:len(m.numBuf)-1]
+		}
+		return m, nil
+
+	case "esc":
+		if m.filtering {
+			m.filtering = false
+			m.filter = ""
+			m.applyFilter()
+			return m, nil
+		}
+		m.quitting = true
+		return m, tea.Quit
+	}
+
+	if m.filtering {
+		if key.Type == tea.KeySpace {
+			m.filter += " "
+		} else if key.Type == tea.KeyRunes {
+			m.filter += string(key.Runes)
+		} else {
+			return m, nil
+		}
+		m.cursor = 0
+		m.applyFilter()
+		return m, nil
+	}
+
+	switch key.String() {
+	case "q":
+		m.quitting = true
+		return m, tea.Quit
+
+	case "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+
+	case "j":
+		if m.cursor < len(m.visible)-1 {
+			m.cursor++
+		}
+
+	case "/":
+		m.filtering = true
+		m.numBuf = ""
+
+	case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		m.numBuf += key.String()
 	}
 
 	return m, nil
@@ -207,8 +261,10 @@ func (m favoriteSelectorModel) View() string {
 func (m favoriteSelectorModel) helpLine() string {
 	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 
-	keys := "up/down: navigate - enter: select - type a number + enter: jump - q/esc: cancel"
-	if m.numBuf != "" {
+	keys := "up/down: navigate - enter: select - type a number + enter: jump - /: filter - q/esc: cancel"
+	if m.filtering {
+		keys = "filter: " + m.filter + "_  (type to filter, enter to select, esc to clear)"
+	} else if m.numBuf != "" {
 		keys = "jump to row: " + m.numBuf + "  (enter to go, backspace to edit)"
 	}
 
@@ -255,4 +311,49 @@ func selectFavorite(caption, config string, favs []Favorite) (int, bool, error) 
 // interactiveTerminal reports whether stdin/stdout are a real terminal.
 func interactiveTerminal() bool {
 	return isatty.IsTerminal(os.Stdout.Fd()) && isatty.IsTerminal(os.Stdin.Fd())
+}
+
+// resolveFavorite finds a favorite by its 1-based number, its alias, its exact
+// project+task, or a unique partial match, and returns its 0-based index.
+func resolveFavorite(value string, favs []Favorite) (int, error) {
+	value = strings.TrimSpace(value)
+
+	if n, err := strconv.Atoi(value); err == nil {
+		if n < 1 || n > len(favs) {
+			return -1, fmt.Errorf("Favorite[%d] not found, there are %d favorites", n, len(favs))
+		}
+		return n - 1, nil
+	}
+
+	for i, f := range favs {
+		if strings.EqualFold(f.Alias, value) {
+			return i, nil
+		}
+	}
+
+	for i, f := range favs {
+		if strings.EqualFold(f.Favorite, value) {
+			return i, nil
+		}
+	}
+
+	var matches []int
+	for i, f := range favs {
+		if favoriteMatches(f, value) {
+			matches = append(matches, i)
+		}
+	}
+
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return -1, fmt.Errorf("no favorite matches '%s'", value)
+	default:
+		var names []string
+		for _, i := range matches {
+			names = append(names, favs[i].Favorite)
+		}
+		return -1, fmt.Errorf("'%s' matches more than one favorite: %s", value, strings.Join(names, ", "))
+	}
 }

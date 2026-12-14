@@ -72,9 +72,61 @@ type Configuration struct {
 
 type Favorite struct {
 	Favorite    string `yaml:"favorite"`
+	Alias       string `yaml:"alias"`
 	Description string `yaml:"description"`
 	Ticket      string `yaml:"ticket"`
 	RequireNote bool   `default:"false" yaml:"require_note"`
+}
+
+// favoriteColumns decides which optional columns a favorites table needs, so
+// the plain table and the interactive selector render the same layout.
+type favoriteColumns struct {
+	alias       bool
+	description bool
+	ticket      bool
+}
+
+func newFavoriteColumns(favs []Favorite) favoriteColumns {
+	var c favoriteColumns
+	for _, f := range favs {
+		c.alias = c.alias || len(f.Alias) > 0
+		c.description = c.description || len(f.Description) > 0
+		c.ticket = c.ticket || len(f.Ticket) > 0
+	}
+	return c
+}
+
+func (c favoriteColumns) header() table.Row {
+	var row table.Row = table.Row{"#", constants.PROJECT_TASK}
+	if c.alias {
+		row = append(row, constants.ALIAS)
+	}
+	if c.description {
+		row = append(row, constants.DESCRIPTION)
+	}
+	if c.ticket {
+		row = append(row, constants.URL)
+	}
+	return append(row, constants.REQUIRE_NOTE_WITH_ASTERISK)
+}
+
+func (c favoriteColumns) row(num int, f Favorite) table.Row {
+	var row table.Row = table.Row{num, f.Favorite}
+	if c.alias {
+		row = append(row, f.Alias)
+	}
+	if c.description {
+		row = append(row, f.Description)
+	}
+	if c.ticket {
+		row = append(row, jira.FormatJiraUrl(jira.JiraBrowseTicketUrl, f.Ticket))
+	}
+	return append(row, f.RequireNote)
+}
+
+// requireNoteColumn is the 1-based number of the last column.
+func (c favoriteColumns) requireNoteColumn() int {
+	return len(c.header())
 }
 
 func init() {
@@ -152,39 +204,14 @@ func showFavoritesTable(favs []Favorite) {
 
 	log.Printf("Favorites found in configuration file[%s]:\n\n", viper.ConfigFileUsed())
 
-	var ticketFound bool = false
-	var descriptionFound bool = false
-	for _, f := range favs {
-		if len(f.Ticket) > 0 {
-			ticketFound = true
-		}
-
-		if len(f.Description) > 0 {
-			descriptionFound = true
-		}
-	}
-
 	style := table.StyleDefault
 	style.Format.Header = text.FormatUpper
 	style.Size.WidthMin = terminalWidth
 	style.Size.WidthMax = terminalWidth
 	t.SetStyle(style)
 
-	var requiredNoteColumn int
-
-	if descriptionFound && ticketFound {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.DESCRIPTION, constants.URL, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 5
-	} else if descriptionFound {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.DESCRIPTION, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 4
-	} else if ticketFound {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.URL, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 4
-	} else {
-		t.AppendHeader(table.Row{"#", constants.PROJECT_TASK, constants.REQUIRE_NOTE_WITH_ASTERISK})
-		requiredNoteColumn = 3
-	}
+	var columns favoriteColumns = newFavoriteColumns(favs)
+	t.AppendHeader(columns.header())
 
 	// Set a couple of the columns to fixed values.
 	t.SetColumnConfigs([]table.ColumnConfig{
@@ -194,25 +221,16 @@ func showFavoritesTable(favs []Favorite) {
 			WidthMax: 3,
 		},
 		{
-			Number:   requiredNoteColumn,
+			Number:   columns.requireNoteColumn(),
 			WidthMin: 13,
 			WidthMax: 13,
 		},
 	})
 
-	// Add all the favorites to the table. The "#" column is 1-based to match
-	// the interactive selector and the --favorite flag.
+	// The "#" column is 1-based to match the interactive selector and the
+	// --favorite flag.
 	for i, f := range favs {
-		num := i + 1
-		if descriptionFound && ticketFound {
-			t.AppendRow(table.Row{num, f.Favorite, f.Description, jira.FormatJiraUrl(jira.JiraBrowseTicketUrl, f.Ticket), f.RequireNote})
-		} else if descriptionFound {
-			t.AppendRow(table.Row{num, f.Favorite, f.Description, f.RequireNote})
-		} else if ticketFound {
-			t.AppendRow(table.Row{num, f.Favorite, jira.FormatJiraUrl(jira.JiraBrowseTicketUrl, f.Ticket), f.RequireNote})
-		} else {
-			t.AppendRow(table.Row{num, f.Favorite, f.RequireNote})
-		}
+		t.AppendRow(columns.row(i+1, f))
 	}
 
 	log.Println(t.Render())

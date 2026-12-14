@@ -123,6 +123,14 @@ func runHello(cmd *cobra.Command, _ []string) {
 	}
 
 	insertHello(db, helloTime)
+
+	var target float64 = viper.GetFloat64(constants.TARGET_HOURS_PER_WEEK)
+	if target > 0 {
+		roundToMinutes = viper.GetInt64(constants.ROUND_TO_MINUTES)
+		weekStart, weekEnd := currentWeekRange(helloTime)
+		work, _ := workAndBreakSeconds(loadEntries(db, weekStart, weekEnd))
+		log.Println(targetProgress("This week", work, target))
+	}
 }
 
 // insertHello writes a HELLO entry at helloTime and greets the user.

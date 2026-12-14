@@ -70,12 +70,36 @@ func (e *Entry) AddEntryProperty(name string, value string) {
 }
 
 func (e *Entry) UpdateEntryProperty(name string, value string) {
-	for _, element := range e.Properties {
-		if strings.EqualFold(element.Name, name) {
-			element.Value = value
+	for i := range e.Properties {
+		if strings.EqualFold(e.Properties[i].Name, name) {
+			e.Properties[i].Value = value
 			break
 		}
 	}
+}
+
+// GetPropertyValue returns the value of the first property with the given
+// name, or an empty string.
+func (e *Entry) GetPropertyValue(name string) string {
+	for _, element := range e.Properties {
+		if strings.EqualFold(element.Name, name) {
+			return element.Value
+		}
+	}
+
+	return constants.EMPTY
+}
+
+// HasTask reports whether any of the entry's tasks matches the given task,
+// ignoring case.
+func (e *Entry) HasTask(task string) bool {
+	for _, element := range e.Properties {
+		if strings.EqualFold(element.Name, constants.TASK) && strings.EqualFold(element.Value, task) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (e *Entry) GetPropertiesAsString() string {

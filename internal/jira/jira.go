@@ -32,21 +32,24 @@ POSSIBILITY OF SUCH DAMAGE.
 package jira
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"khronos/constants"
 	"khronos/internal/models"
+	"khronos/internal/rest"
 	"khronos/internal/util"
-	"log"
-	"os"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/agrison/go-commons-lang/stringUtils"
-	"github.com/fatih/color"
 )
 
 var JiraPushUrl string
 var JiraLogWorkToTicketUrl string
+var JiraWorklogUrl string
 var JiraBrowseTicketUrl string
 
 //  {
@@ -77,8 +80,8 @@ type Comment struct {
 
 // Block is one block inside the comment, for example a paragraph.
 type Block struct {
-	Type    string     `json:"type"`    // for example "paragraph"
-	Content []TextNode `json:"content"` // text runs inside the paragraph
+	Type    string     `json:"type"`              // for example "paragraph"
+	Content []TextNode `json:"content,omitempty"` // text runs inside the paragraph
 }
 
 // TextNode is a text run inside a paragraph.
@@ -95,10 +98,17 @@ func FormatJiraUrl(url string, ticket string) string {
 	}
 }
 
+// JiraRequest is one worklog to push. Entries that were split at midnight are
+// merged back into a single request per entry.
 type JiraRequest struct {
-	EntryUid int64
-	Ticket   string
-	Payload  []byte
+	EntryUid  int64
+	Ticket    string
+	Started   time.Time
+	Seconds   int64
+	Note      string
+	Skip      bool
+	Payload   []byte
+	EntryTime string
 }
 
 // JIRATimeLayout is the layout Jira expects: three-digit milliseconds and an
@@ -116,56 +126,168 @@ func UTCToJira(utcStr string) (string, error) {
 	return t.UTC().Format(JIRATimeLayout), nil
 }
 
-func JiraNewRequests(roundToMinutes int64, entries []models.Entry) (result []JiraRequest) {
+// NewPayload builds the JSON worklog body.
+func NewPayload(started time.Time, seconds int64, note string) ([]byte, error) {
+	var paragraph Block = Block{Type: "paragraph"}
+	if len(note) > 0 {
+		paragraph.Content = []TextNode{{Type: "text", Text: note}}
+	}
+
+	p := Payload{
+		Started:          started.UTC().Format(JIRATimeLayout),
+		TimeSpentSeconds: seconds,
+		Comment: Comment{
+			Type:    "doc",
+			Version: 1,
+			Content: []Block{paragraph},
+		},
+	}
+
+	return json.Marshal(p)
+}
+
+// JiraNewRequests builds one request for each entry that has a ticket and has
+// not been pushed. An entry records when the work ended, so the worklog starts
+// at the entry time minus its duration. Requests whose rounded duration is
+// below the Jira minimum are flagged with Skip.
+func JiraNewRequests(roundToMinutes int64, entries []models.Entry) (result []JiraRequest, err error) {
 	var requests []JiraRequest
+	var index = map[int64]int{}
 
 	for _, entry := range entries {
 		var ticket string = entry.GetTicketAsString()
 		var pushed string = entry.GetPushedAsString()
 
-		// Only look at records that have a ticket associated with them and the
-		// pushed string is empty.
-		if !stringUtils.IsBlank(ticket) && stringUtils.IsBlank(pushed) {
-			var request JiraRequest
-			request.EntryUid = entry.Uid
-			request.Ticket = entry.GetTicketAsString()
-			jiraTime, err := UTCToJira(entry.EntryDatetime)
-			if err != nil {
-				log.Fatalf("%s: Failed to convert %s to Jira time.\n", color.RedString(constants.FATAL_NORMAL_CASE),
-					entry.EntryDatetime)
-				os.Exit(1)
-			}
+		if stringUtils.IsBlank(ticket) || !stringUtils.IsBlank(pushed) {
+			continue
+		}
 
-			p := Payload{
-				Started:          jiraTime,
-				TimeSpentSeconds: util.Round(roundToMinutes, entry.Duration),
-				Comment: Comment{
-					Type:    "doc",
-					Version: 1,
-					Content: []Block{
-						{
-							Type: "paragraph",
-							Content: []TextNode{
-								{
-									Type: "text",
-									Text: entry.Note,
-								},
-							},
-						},
-					},
-				},
-			}
+		end, parseErr := time.Parse(time.RFC3339, entry.EntryDatetime)
+		if parseErr != nil {
+			return nil, fmt.Errorf("cannot parse %q as RFC3339 timestamp: %w", entry.EntryDatetime, parseErr)
+		}
+		var started time.Time = end.Add(-time.Duration(entry.Duration) * time.Second)
 
-			bytes, err := json.Marshal(p)
-			if err != nil {
-				log.Fatalf("Failed to marshal payload %v", err)
-				os.Exit(1)
+		if i, found := index[entry.Uid]; found {
+			requests[i].Seconds += entry.Duration
+			if started.Before(requests[i].Started) {
+				requests[i].Started = started
 			}
+			continue
+		}
 
-			request.Payload = bytes
-			requests = append(requests, request)
+		index[entry.Uid] = len(requests)
+		requests = append(requests, JiraRequest{
+			EntryUid:  entry.Uid,
+			Ticket:    ticket,
+			Started:   started,
+			Seconds:   entry.Duration,
+			Note:      entry.Note,
+			EntryTime: entry.EntryDatetime,
+		})
+	}
+
+	for i := range requests {
+		requests[i].Seconds = util.Round(roundToMinutes, requests[i].Seconds)
+		if requests[i].Seconds < constants.JIRA_MINIMUM_WORKLOG_SECONDS {
+			requests[i].Skip = true
+			continue
+		}
+
+		requests[i].Payload, err = NewPayload(requests[i].Started, requests[i].Seconds, requests[i].Note)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	return requests
+	return requests, nil
+}
+
+// FormatWorklogReference stores the ticket and worklog id together so a later
+// change can find the worklog even if the entry's ticket was amended.
+func FormatWorklogReference(ticket string, worklogId string) string {
+	return ticket + "/" + worklogId
+}
+
+// ParseWorklogReference splits a value written by FormatWorklogReference.
+func ParseWorklogReference(value string) (ticket string, worklogId string, ok bool) {
+	i := strings.LastIndex(value, "/")
+	if i <= 0 || i == len(value)-1 {
+		return constants.EMPTY, constants.EMPTY, false
+	}
+
+	return value[:i], value[i+1:], true
+}
+
+// Client sends worklog requests to Jira.
+type Client struct {
+	Credentials models.Credentials
+}
+
+// AddWorklog creates a worklog on the ticket and returns its id.
+func (c Client) AddWorklog(ticket string, payload []byte) (string, error) {
+	body, err := c.send(http.MethodPost, FormatJiraUrl(JiraLogWorkToTicketUrl, ticket), payload, http.StatusCreated)
+	if err != nil {
+		return constants.EMPTY, err
+	}
+
+	var created struct {
+		Id string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil || created.Id == constants.EMPTY {
+		return constants.EMPTY, nil
+	}
+
+	return created.Id, nil
+}
+
+// UpdateWorklog replaces an existing worklog on the ticket.
+func (c Client) UpdateWorklog(ticket string, worklogId string, payload []byte) error {
+	_, err := c.send(http.MethodPut, fmt.Sprintf(JiraWorklogUrl, ticket, worklogId), payload, http.StatusOK)
+	return err
+}
+
+// DeleteWorklog removes an existing worklog from the ticket.
+func (c Client) DeleteWorklog(ticket string, worklogId string) error {
+	_, err := c.send(http.MethodDelete, fmt.Sprintf(JiraWorklogUrl, ticket, worklogId), nil, http.StatusNoContent)
+	return err
+}
+
+func (c Client) send(method string, url string, payload []byte, expectedStatus int) ([]byte, error) {
+	var reader io.Reader
+	if payload != nil {
+		reader = bytes.NewReader(payload)
+	}
+
+	request, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		return nil, err
+	}
+
+	request.Header.Add("Authorization", "Basic "+rest.BasicAuth(&c.Credentials))
+	request.Header.Add("Accept", "application/json")
+	if payload != nil {
+		request.Header.Add("Content-Type", "application/json")
+	}
+
+	response, err := rest.HTTPClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if response.StatusCode != expectedStatus {
+		var text string = strings.TrimSpace(string(body))
+		if len(text) > 300 {
+			text = text[:300] + "..."
+		}
+		return body, fmt.Errorf("%s %s", response.Status, text)
+	}
+
+	return body, nil
 }

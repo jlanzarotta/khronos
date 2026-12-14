@@ -65,6 +65,8 @@ var rootCmd = &cobra.Command{
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
+	registerCompletions()
+
 	err := rootCmd.Execute()
 	if err != nil {
 		os.Exit(1)
@@ -172,6 +174,13 @@ func initConfig() {
 	// Set day of the week when determining start of the week.
 	viper.SetDefault(constants.WEEK_START, "Sunday")
 
+	// Targets are off until the user sets them.
+	viper.SetDefault(constants.TARGET_HOURS_PER_DAY, 0)
+	viper.SetDefault(constants.TARGET_HOURS_PER_WEEK, 0)
+
+	// The check command flags entries longer than this many hours.
+	viper.SetDefault(constants.CHECK_LONG_ENTRY_HOURS, 4)
+
 	// Read the configuration file.
 	err = viper.ReadInConfig()
 	if err != nil {
@@ -213,14 +222,17 @@ func initConfig() {
 	// Set the default carbon settings. These settings affect each time we ask carbon to create a new instance.
 	carbon.SetTimezone(carbon.UTC)
 
-	if !strings.EqualFold(viper.GetString(constants.PUSH_TYPE), constants.PUSH_TYPE_JIRA) {
+	// Pushing is optional, so only a push type that is present and wrong is fatal.
+	var pushType string = viper.GetString(constants.PUSH_TYPE)
+	if !stringUtils.IsBlank(pushType) && !strings.EqualFold(pushType, constants.PUSH_TYPE_JIRA) {
 		log.Fatalf("%s: Invalid push type.  Please correct your configuration.\n", color.RedString(constants.FATAL_NORMAL_CASE))
 		os.Exit(1)
 	}
 
 	if !stringUtils.IsBlank(viper.GetString(constants.PUSH_URL)) {
-		jira.JiraPushUrl = viper.GetString(constants.PUSH_URL)
+		jira.JiraPushUrl = strings.TrimRight(viper.GetString(constants.PUSH_URL), "/")
 		jira.JiraLogWorkToTicketUrl = jira.JiraPushUrl + constants.PUSH_JIRA_V3_URL_TEMPLATE
+		jira.JiraWorklogUrl = jira.JiraPushUrl + constants.PUSH_JIRA_V3_WORKLOG_URL_TEMPLATE
 		jira.JiraBrowseTicketUrl = jira.JiraPushUrl + "/browse/%s"
 	}
 }

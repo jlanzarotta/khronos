@@ -31,17 +31,15 @@ POSSIBILITY OF SUCH DAMAGE.
 package cmd
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"khronos/constants"
 	"khronos/internal/database"
 	"khronos/internal/jira"
 	"khronos/internal/models"
-	"khronos/internal/rest"
 	"khronos/internal/util"
 	"log"
-	"net/http"
 	"os"
 	"sort"
 	"strconv"
@@ -110,52 +108,133 @@ func dateRange(start *carbon.Carbon, end *carbon.Carbon) {
 	*end = *end.AddDays(6).EndOfDay()
 }
 
+// exportWriter opens the export destination on first use and appends to it on
+// every later call. Standard output is never closed.
+func exportWriter() (io.Writer, func()) {
+	typeStr, _ := _cmd.Flags().GetString(constants.EXPORT_TYPE)
+	output, _ := _cmd.Flags().GetString(constants.FLAG_OUTPUT)
+
+	if output == constants.STDOUT_FILENAME {
+		return os.Stdout, func() {}
+	}
+
+	if len(strings.TrimSpace(exportFilename)) == 0 {
+		if len(strings.TrimSpace(output)) > 0 {
+			exportFilename = output
+		} else {
+			exportFilename = constants.APPLICATION_NAME_LOWERCASE + "_report_" + carbon.Now(carbon.Local).ToShortDateTimeString() + "." + typeStr
+		}
+
+		// Start with an empty file so a reused --output name is not appended to.
+		file, err := os.OpenFile(exportFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			log.Fatal(err)
+		}
+		file.Close()
+	}
+
+	file, err := os.OpenFile(exportFilename, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	return file, func() { file.Close() }
+}
+
 func export(title string, t table.Writer) {
 	exporting, _ := _cmd.Flags().GetBool(constants.EXPORT)
-	if exporting {
-		typeStr, _ := _cmd.Flags().GetString(constants.EXPORT_TYPE)
-		if len(strings.TrimSpace(exportFilename)) == 0 {
-			// Create our new export file.
-			exportFilename = constants.APPLICATION_NAME_LOWERCASE + "_report_" + carbon.Now(carbon.Local).ToShortDateTimeString()
-			if typeStr == string(models.ExportTypeCSV) {
-				exportFilename += ".csv"
-			} else if typeStr == string(models.ExportTypeHTML) {
-				exportFilename += ".html"
-			} else {
-				exportFilename += ".md"
+	if !exporting {
+		return
+	}
+
+	typeStr, _ := _cmd.Flags().GetString(constants.EXPORT_TYPE)
+	if typeStr == string(models.ExportTypeJSON) {
+		// JSON exports the entries once rather than each table.
+		return
+	}
+
+	writer, closeWriter := exportWriter()
+	defer closeWriter()
+
+	var err error
+	fmt.Fprintln(writer, title)
+
+	if typeStr == string(models.ExportTypeCSV) {
+		_, err = fmt.Fprint(writer, t.RenderCSV())
+	} else if typeStr == string(models.ExportTypeHTML) {
+		_, err = fmt.Fprint(writer, t.RenderHTML())
+	} else {
+		_, err = fmt.Fprint(writer, t.RenderMarkdown())
+	}
+
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Fprintln(writer)
+}
+
+// jsonEntry is one entry in a JSON export.
+type jsonEntry struct {
+	Uid             int64    `json:"uid"`
+	Date            string   `json:"date"`
+	Start           string   `json:"start"`
+	End             string   `json:"end"`
+	DurationSeconds int64    `json:"duration_seconds"`
+	RoundedSeconds  int64    `json:"rounded_seconds"`
+	Project         string   `json:"project"`
+	Tasks           []string `json:"tasks"`
+	Note            string   `json:"note"`
+	Ticket          string   `json:"ticket,omitempty"`
+	Pushed          string   `json:"pushed,omitempty"`
+}
+
+// exportJSON writes the report's entries as a JSON array when a JSON export
+// was requested.
+func exportJSON(entries []models.Entry) {
+	exporting, _ := _cmd.Flags().GetBool(constants.EXPORT)
+	typeStr, _ := _cmd.Flags().GetString(constants.EXPORT_TYPE)
+	if !exporting || typeStr != string(models.ExportTypeJSON) {
+		return
+	}
+
+	var rows []jsonEntry = make([]jsonEntry, 0, len(entries))
+	for _, entry := range entries {
+		var end carbon.Carbon = *carbon.Parse(entry.EntryDatetime).SetTimezone(carbon.Local)
+		var start carbon.Carbon = *end.Copy().SubSeconds(int(entry.Duration))
+
+		var tasks []string = []string{}
+		for _, p := range entry.Properties {
+			if strings.EqualFold(p.Name, constants.TASK) {
+				tasks = append(tasks, p.Value)
 			}
-
-			_, err := os.OpenFile(exportFilename, os.O_CREATE|os.O_WRONLY, 0644)
-			if err != nil {
-				log.Fatal(err)
-			}
 		}
 
-		// Open the file for appending.
-		file, err := os.OpenFile(exportFilename, os.O_APPEND|os.O_WRONLY, 0)
-		if err != nil {
-			log.Fatal(err)
-		}
+		rows = append(rows, jsonEntry{
+			Uid:             entry.Uid,
+			Date:            end.Format(constants.CARBON_DATE_FORMAT),
+			Start:           start.ToIso8601String(),
+			End:             end.ToIso8601String(),
+			DurationSeconds: entry.Duration,
+			RoundedSeconds:  util.Round(roundToMinutes, entry.Duration),
+			Project:         entry.Project,
+			Tasks:           tasks,
+			Note:            entry.Note,
+			Ticket:          entry.GetTicketAsString(),
+			Pushed:          entry.GetPushedAsString(),
+		})
+	}
 
-		// Remember to close the file.
-		defer file.Close()
+	data, err := json.MarshalIndent(rows, "", "  ")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-		file.WriteString(title + "\n")
+	writer, closeWriter := exportWriter()
+	defer closeWriter()
 
-		// Render the table to the file.
-		if typeStr == string(models.ExportTypeCSV) {
-			_, err = file.WriteString(t.RenderCSV())
-		} else if typeStr == string(models.ExportTypeHTML) {
-			_, err = file.WriteString(t.RenderHTML())
-		} else {
-			_, err = file.WriteString(t.RenderMarkdown())
-		}
-
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		file.WriteString("\n")
+	if _, err := fmt.Fprintln(writer, string(data)); err != nil {
+		log.Fatal(err)
 	}
 }
 
@@ -166,14 +245,19 @@ func init() {
 	reportCmd.Flags().BoolP(constants.FLAG_YESTERDAY, constants.EMPTY, false, "Report on yesterday's entries.")
 	reportCmd.Flags().BoolP(constants.FLAG_TODAY, constants.EMPTY, false, "Report on today's entries.")
 	reportCmd.Flags().BoolP(constants.FLAG_PUSH, constants.EMPTY, false, "Push the reported entries that have not yet been pushed.")
+	reportCmd.Flags().BoolP(constants.FLAG_MONTH, constants.EMPTY, false, "Report on the current month's entries.")
+	reportCmd.Flags().BoolP(constants.FLAG_PREVIOUS_MONTH, constants.EMPTY, false, "Report on the previous month's entries.")
+	reportCmd.Flags().IntP(constants.FLAG_LAST, constants.EMPTY, 0, "Report on the last N days, including today.")
 	reportCmd.Flags().StringVarP(&project, constants.FLAG_PROJECT, constants.EMPTY, constants.EMPTY, "Report on a specific project.")
-	reportCmd.Flags().StringVarP(&givenDate, constants.FLAG_DATE, constants.EMPTY, constants.EMPTY, "Report on the given day's entries in "+constants.DATE_FORMAT_YYYY_MM_DD+" format.")
+	reportCmd.Flags().String(constants.FLAG_TASK, constants.EMPTY, "Report on a specific task.")
+	reportCmd.Flags().String(constants.FLAG_TICKET, constants.EMPTY, "Report on a specific Jira ticket.")
+	reportCmd.Flags().StringVarP(&givenDate, constants.FLAG_DATE, constants.EMPTY, constants.EMPTY, "Report on the given day's entries in "+constants.DATE_FORMAT_YYYY_MM_DD+" format or natural language, e.g., 'last friday'.")
 	reportCmd.Flags().BoolP(constants.FLAG_LAST_ENTRY, constants.EMPTY, false, "Display the last entry's information.")
-	reportCmd.Flags().StringVarP(&from, constants.FLAG_FROM, constants.EMPTY, constants.EMPTY, "Specify an inclusive start date to report in "+constants.DATE_FORMAT_YYYY_MM_DD+" format.")
-	reportCmd.Flags().StringVarP(&to, constants.FLAG_TO, constants.EMPTY, constants.EMPTY, "Specify an inclusive end date to report in "+constants.DATE_FORMAT_YYYY_MM_DD+" format.  If this is a day of the week, then it is the next occurrence from the start date of the report, including the start date itself.")
-	reportCmd.MarkFlagsRequiredTogether(constants.FLAG_FROM, constants.FLAG_TO)
+	reportCmd.Flags().StringVarP(&from, constants.FLAG_FROM, constants.EMPTY, constants.EMPTY, "Specify an inclusive start date in "+constants.DATE_FORMAT_YYYY_MM_DD+" format or natural language, e.g., 'last monday'.  Without --to, the report runs through today.")
+	reportCmd.Flags().StringVarP(&to, constants.FLAG_TO, constants.EMPTY, constants.EMPTY, "Specify an inclusive end date in "+constants.DATE_FORMAT_YYYY_MM_DD+" format or natural language.  Requires --from.")
 	reportCmd.Flags().BoolP(constants.EXPORT, constants.EMPTY, false, "Export to file.")
-	reportCmd.Flags().Var(&exportType, constants.EXPORT_TYPE, `Type of export file.  Allowed values: "csv", "html" or "md"`)
+	reportCmd.Flags().Var(&exportType, constants.EXPORT_TYPE, `Type of export file.  Allowed values: "csv", "html", "md" or "json"`)
+	reportCmd.Flags().String(constants.FLAG_OUTPUT, constants.EMPTY, `Export file name.  Use "-" to write to standard output.  Requires --export.`)
 	reportCmd.MarkFlagsRequiredTogether(constants.EXPORT, constants.EXPORT_TYPE)
 	rootCmd.AddCommand(reportCmd)
 
@@ -448,7 +532,9 @@ func reportByEntry(entries []models.Entry) {
 		var pushed string = constants.EMPTY
 		if !stringUtils.IsBlank(entry.GetTicketAsString()) {
 			pushed = constants.NO_NORMAL_CASE
-			if !stringUtils.IsBlank(entry.GetPushedAsString()) {
+			if strings.EqualFold(entry.GetPushedAsString(), constants.PUSHED_SKIPPED) {
+				pushed = constants.SKIPPED_NORMAL_CASE
+			} else if !stringUtils.IsBlank(entry.GetPushedAsString()) {
 				pushed = constants.YES_NORMAL_CASE
 			}
 		}
@@ -673,17 +759,7 @@ func reportByTask(entries []models.Entry) {
 }
 
 func reportTotalWorkAndBreakTime(entries []models.Entry) {
-	var totalWorkDuration int64 = 0
-	var totalBreakDuration int64 = 0
-
-	// Calculate total time worked and total times on break.
-	for _, entry := range entries {
-		if strings.EqualFold(entry.Project, constants.BREAK) {
-			totalBreakDuration += util.Round(roundToMinutes, entry.Duration)
-		} else {
-			totalWorkDuration += util.Round(roundToMinutes, entry.Duration)
-		}
-	}
+	totalWorkDuration, totalBreakDuration := workAndBreakSeconds(entries)
 
 	log.Printf("\n")
 
@@ -736,6 +812,9 @@ func runReport(cmd *cobra.Command, _ []string) {
 
 	currentWeek, _ := cmd.Flags().GetBool(constants.FLAG_CURRENT_WEEK)
 	previousWeek, _ := cmd.Flags().GetBool(constants.FLAG_PREVIOUS_WEEK)
+	month, _ := cmd.Flags().GetBool(constants.FLAG_MONTH)
+	previousMonth, _ := cmd.Flags().GetBool(constants.FLAG_PREVIOUS_MONTH)
+	lastDays, _ := cmd.Flags().GetInt(constants.FLAG_LAST)
 	yesterday, _ := cmd.Flags().GetBool(constants.FLAG_YESTERDAY)
 	push, _ := cmd.Flags().GetBool(constants.FLAG_PUSH)
 	givenDateStr, _ := cmd.Flags().GetString(constants.FLAG_DATE)
@@ -743,47 +822,81 @@ func runReport(cmd *cobra.Command, _ []string) {
 	fromDateStr, _ := cmd.Flags().GetString(constants.FLAG_FROM)
 	toDateStr, _ := cmd.Flags().GetString(constants.FLAG_TO)
 	project, _ := cmd.Flags().GetString(constants.FLAG_PROJECT)
+	task, _ := cmd.Flags().GetString(constants.FLAG_TASK)
+	ticket, _ := cmd.Flags().GetString(constants.FLAG_TICKET)
+	output, _ := cmd.Flags().GetString(constants.FLAG_OUTPUT)
+	exporting, _ := cmd.Flags().GetBool(constants.EXPORT)
+
+	if !stringUtils.IsEmpty(output) && !exporting {
+		log.Fatalf("%s: --%s requires --%s and --%s.\n", color.RedString(constants.FATAL_NORMAL_CASE), constants.FLAG_OUTPUT, constants.EXPORT, constants.EXPORT_TYPE)
+		os.Exit(1)
+	}
+
+	if !stringUtils.IsEmpty(toDateStr) && stringUtils.IsEmpty(fromDateStr) {
+		log.Fatalf("%s: --%s requires --%s.\n", color.RedString(constants.FATAL_NORMAL_CASE), constants.FLAG_TO, constants.FLAG_FROM)
+		os.Exit(1)
+	}
+
+	if lastDays < 0 {
+		log.Fatalf("%s: --%s must be 1 or more.\n", color.RedString(constants.FATAL_NORMAL_CASE), constants.FLAG_LAST)
+		os.Exit(1)
+	}
 
 	// If we are supposed to push report items, validate that we first valid push configuration.
 	if push {
 		pushCredentials = validatePush()
 	}
 
-	var now carbon.Carbon = *carbon.Now()
-	var start carbon.Carbon = *now.Copy()
-	var end carbon.Carbon = *now.Copy()
-
 	if lastEntry {
 		reportByLastEntry()
 		os.Exit(0)
-	} else if stringUtils.IsEmpty(fromDateStr) &&
-		stringUtils.IsEmpty(toDateStr) &&
-		currentWeek {
+	}
+
+	var now carbon.Carbon = localNow()
+	var start carbon.Carbon = *now.Copy()
+	var end carbon.Carbon = *now.Copy()
+	var isWeek bool = false
+	var isSingleDay bool = false
+
+	if !stringUtils.IsEmpty(fromDateStr) {
+		start, _ = localDayRange(mustParseDate(constants.FLAG_FROM, fromDateStr))
+		if !stringUtils.IsEmpty(toDateStr) {
+			_, end = localDayRange(mustParseDate(constants.FLAG_TO, toDateStr))
+		} else {
+			end = *now.Copy().EndOfDay()
+		}
+
+		if end.Lt(&start) {
+			log.Fatalf("%s: --%s is before --%s.\n", color.RedString(constants.FATAL_NORMAL_CASE), constants.FLAG_TO, constants.FLAG_FROM)
+			os.Exit(1)
+		}
+	} else if currentWeek {
 		dateRange(&start, &end)
-	} else if stringUtils.IsEmpty(fromDateStr) &&
-		stringUtils.IsEmpty(toDateStr) &&
-		previousWeek {
+		isWeek = true
+	} else if previousWeek {
 		start = *start.SubWeek()
 		dateRange(&start, &end)
-	} else if !stringUtils.IsEmpty(fromDateStr) &&
-		!stringUtils.IsEmpty(toDateStr) {
-		start = *carbon.Parse(fromDateStr)
-		end = *carbon.Parse(toDateStr)
+		isWeek = true
+	} else if month {
+		start = *now.Copy().StartOfMonth()
+		end = *now.Copy().EndOfMonth()
+	} else if previousMonth {
+		var previous *carbon.Carbon = now.Copy().StartOfMonth().SubDay()
+		start = *previous.Copy().StartOfMonth()
+		end = *previous.Copy().EndOfMonth()
+	} else if lastDays > 0 {
+		start = *now.Copy().SubDays(lastDays - 1).StartOfDay()
+		end = *now.Copy().EndOfDay()
+		isSingleDay = lastDays == 1
 	} else if !stringUtils.IsEmpty(givenDateStr) {
-		// Report for given date.
-		start = *carbon.Parse(givenDateStr).StartOfDay()
-		end = *carbon.Parse(givenDateStr).EndOfDay()
+		start, end = localDayRange(mustParseDate(constants.FLAG_DATE, givenDateStr))
+		isSingleDay = true
+	} else if yesterday {
+		start, end = localDayRange(*now.Copy().SubDay())
+		isSingleDay = true
 	} else {
-		if yesterday {
-			// Report for yesterday
-			yesterday := carbon.Yesterday()
-			start = *yesterday.StartOfDay()
-			end = *yesterday.EndOfDay()
-		} else {
-			// Report for today.
-			start = *now.StartOfDay()
-			end = *now.EndOfDay()
-		}
+		start, end = localDayRange(now)
+		isSingleDay = true
 	}
 
 	if viper.GetBool(constants.DEBUG) {
@@ -796,149 +909,31 @@ func runReport(cmd *cobra.Command, _ []string) {
 	log.Printf("%s\n", separator(fmt.Sprintf("%s(%d) to %s(%d)", start.ToDateTimeString(), startWeek,
 		end.ToDateTimeString(), endWeek)))
 
-	// Get the unique UIDs between the specified start and end dates.
+	// Durations are computed over every entry in the range before any filter is
+	// applied, otherwise a filtered entry would absorb the time of the entries
+	// removed in front of it.
 	db := database.New(viper.GetString(constants.DATABASE_FILE))
-	var distinctUIDs []database.DistinctUID = db.GetDistinctUIDs(start, end, project)
-
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("\n*****\nGetDistinctUIDs returned...\n*****\n")
-	}
-
-	// Declare the "IN" string used in the db.GetEntries() call.
-	var in string = constants.EMPTY
-
-	// Loop through the distinct UIDs and pull out the UID and construct the
-	// "in" statement for later use.
-	for _, element := range distinctUIDs {
-		if viper.GetBool(constants.DEBUG) {
-			log.Printf("%d, %s, %s\n", element.Uid, element.Project, element.EntryDatetime)
-		}
-
-		if !stringUtils.IsEmpty(in) {
-			in = in + ", "
-		}
-
-		in = in + strconv.FormatInt(element.Uid, 10)
-	}
-
-	// Get all the Entries associated with the list of UIDs.
-	var entries []models.Entry = db.GetEntries(in)
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("\n*****\nDumping what GetEntries() returned...\n*****\n")
-		for _, entry := range entries {
-			log.Printf("UID[%d], Project[%s], Note[%#v], EntryDatetime[%s], Properties[%#v]\n",
-				entry.Uid, entry.Project, entry.Note, entry.EntryDatetime, entry.GetPropertiesAsString())
-		}
-	}
-
-	var newEntries []models.Entry
-
-	// Calculate the duration between each UID.
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("\n*****\nUpdating entries with durations...\n*****\n")
-	}
-
-	for index := range entries {
-		// Check to see if the 1st element we have is a HELLO.  If not, we need to adjust
-		// accordingly.
-		if index == 0 || strings.EqualFold(entries[index].Project, constants.HELLO) {
-			var current carbon.Carbon = *carbon.Parse(entries[index].EntryDatetime).SetTimezone(carbon.Local)
-			if current.Error != nil {
-				log.Fatalf("%s: Unable to parse EntryDateTime. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), current.Error)
-				os.Exit(1)
-			}
-
-			// Prior is Midnight since this is the 1st record.
-			var midnight carbon.Carbon = *current.StartOfDay()
-			var entry models.Entry = models.NewEntry(entries[index].Uid, entries[index].Project, entries[index].Note, entries[index].EntryDatetime)
-			entry.Properties = entries[index].Properties
-			entry.Duration = current.DiffAbsInSeconds(&midnight)
-			newEntries = append(newEntries, entry)
-		} else {
-			var current carbon.Carbon = *carbon.Parse(entries[index].EntryDatetime).SetTimezone(carbon.Local)
-			if current.Error != nil {
-				log.Fatalf("%s: Unable to parse EntryDateTime. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), current.Error)
-				os.Exit(1)
-			}
-
-			var prior carbon.Carbon = *carbon.Parse(entries[index-1].EntryDatetime).SetTimezone(carbon.Local)
-			if prior.Error != nil {
-				log.Fatalf("%s: Unable to parse EntryDateTime. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), prior.Error)
-				os.Exit(1)
-			}
-
-			// Are the days between the current and prior different?  If they
-			// are, that means we went over midnight.
-			if !current.IsSameDay(&prior) {
-				// Since we have an entry that goes over midnight, we need to
-				// create two entries.  One for the time before midnight and one
-				// for the time after midnight.
-				if viper.GetBool(constants.DEBUG) {
-					log.Printf("We went over midnight.\n")
-					log.Printf("    current[%s] prior[%s]\n", &current, &prior)
-					log.Printf("    prior midnight[%s]\n", prior.EndOfDay())
-				}
-
-				// Before midnight.
-				var entry models.Entry = models.NewEntry(entries[index].Uid, entries[index].Project, entries[index].Note, prior.EndOfDay().ToRfc3339String())
-				entry.Properties = entries[index].Properties
-				entry.Duration = prior.EndOfDay().DiffAbsInSeconds(&prior)
-				newEntries = append(newEntries, entry)
-
-				// After midnight.
-				entry = models.NewEntry(entries[index].Uid, entries[index].Project, entries[index].Note, current.ToRfc3339String())
-				entry.Properties = entries[index].Properties
-				entry.Duration = current.StartOfDay().DiffAbsInSeconds(&current)
-				newEntries = append(newEntries, entry)
-			} else {
-				var entry models.Entry = models.NewEntry(entries[index].Uid, entries[index].Project, entries[index].Note, entries[index].EntryDatetime)
-				entry.Properties = entries[index].Properties
-				entry.Duration = current.DiffAbsInSeconds(&prior)
-				newEntries = append(newEntries, entry)
-			}
-		}
-	}
-
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("\n*****\nDumping the NEW Entries collection...\n*****\n")
-		for index, entry := range newEntries {
-			log.Printf("Index[%d] UID[%d], Project[%s], Note[%#v], EntryDatetime[%s], Properties[%#v] Duration[%d or %s]\n",
-				index, entry.Uid, entry.Project, entry.Note, entry.EntryDatetime, entry.GetPropertiesAsString(), entry.Duration,
-				secondsToHuman(entry.Duration, true))
-		}
-	}
-
-	var newEntriesWithoutHello []models.Entry
-	for index := range newEntries {
-		if strings.EqualFold(newEntries[index].Project, constants.HELLO) {
-			continue
-		} else {
-			var entry models.Entry = models.NewEntry(newEntries[index].Uid, newEntries[index].Project, newEntries[index].Note, newEntries[index].EntryDatetime)
-			entry.Properties = newEntries[index].Properties
-			entry.Duration = newEntries[index].Duration
-			newEntriesWithoutHello = append(newEntriesWithoutHello, entry)
-		}
-	}
-
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("\n*****\nDumping the NEW Entries without HELLOs collection...\n*****\n")
-		for index, entry := range newEntriesWithoutHello {
-			log.Printf("Index[%d] UID[%d], Project[%s], Note[%#v], EntryDatetime[%s], Properties[%#v] Duration[%d or %s]\n",
-				index, entry.Uid, entry.Project, entry.Note, entry.EntryDatetime, entry.GetPropertiesAsString(), entry.Duration,
-				secondsToHuman(entry.Duration, true))
-		}
-	}
+	var entries []models.Entry = filterEntries(loadEntries(db, start, end), project, task, ticket)
 
 	// Check if the user wants 24h formatted time.
 	if viper.GetBool(constants.DISPLAY_TIME_IN_24H_FORMAT) {
 		startEndTimeFormat = constants.CARBON_START_END_TIME_24H_FORMAT
 	}
 
-	// Replace our existing collection of entries with our new collection.
-	entries = newEntriesWithoutHello
-
 	// Run each of the reports, if configured to do so.
 	reportTotalWorkAndBreakTime(entries)
+
+	work, _ := workAndBreakSeconds(entries)
+	if isSingleDay {
+		if line := targetProgress("Daily Target", work, viper.GetFloat64(constants.TARGET_HOURS_PER_DAY)); line != constants.EMPTY {
+			log.Println(line)
+		}
+	}
+	if isWeek {
+		if line := targetProgress("Weekly Target", work, viper.GetFloat64(constants.TARGET_HOURS_PER_WEEK)); line != constants.EMPTY {
+			log.Println(line)
+		}
+	}
 
 	if viper.GetBool(constants.REPORT_BY_PROJECT) {
 		reportByProject(entries)
@@ -956,91 +951,11 @@ func runReport(cmd *cobra.Command, _ []string) {
 		reportByDay(entries)
 	}
 
+	exportJSON(entries)
+
 	// If the user has asked to push these updates to the server, do so.
 	if push {
-		pushEntries(db, entries)
-	}
-}
-
-func validatePush() models.Credentials {
-	return rest.ReadCredentials()
-}
-
-type HttpRequest struct {
-	EntryUid int64
-	Request  *http.Request
-}
-
-func pushEntries(db *database.Database, entries []models.Entry) {
-	var httpRequests []HttpRequest
-
-	// Collect unpushed requests.
-	var payloads []jira.JiraRequest = jira.JiraNewRequests(roundToMinutes, entries)
-
-	// Were there any unpushed requests found? If so, process them.
-	if len(payloads) > 0 {
-		// Transform all the unpushed Jira requests into HTTP requests.
-		for _, payload := range payloads {
-			request, _ := http.NewRequest("POST", jira.FormatJiraUrl(jira.JiraLogWorkToTicketUrl, payload.Ticket), bytes.NewBuffer(payload.Payload))
-			request.Header.Add("Authorization", fmt.Sprintf("Basic %v", rest.BasicAuth(&pushCredentials)))
-			request.Header.Add("Content-Type", "application/json")
-			var httpRequest HttpRequest = HttpRequest{EntryUid: payload.EntryUid, Request: request}
-			httpRequests = append(httpRequests, httpRequest)
-		}
-
-		// If in debug, dump all the HTTP requests to the screen.
-		if viper.GetBool(constants.DEBUG) {
-			log.Printf("\n*****\nDumping all HTTP requests...\n*****\n")
-			for _, httpRequest := range httpRequests {
-				log.Printf("Entry UID: %d Request: %v\n", httpRequest.EntryUid, httpRequest.Request)
-			}
-		}
-
-		// Ask the user if they want to push these changes or not.
-		yesNo := yesNoPrompt("\nThere are %d unpushed entries. Push them to the server?", len(payloads))
-		if yesNo {
-			// Yep...
-			err := util.RunWithSpinner("Pushing entries", func() error {
-				// Attempt to push each entry to the server.
-				for _, httpRequest := range httpRequests {
-					result, err := rest.HTTPClient.Do(httpRequest.Request)
-					if err != nil {
-						return fmt.Errorf("failed to send %v: %v", httpRequest, err)
-					}
-					defer result.Body.Close()
-					body, err := io.ReadAll(result.Body)
-					if err != nil {
-						return fmt.Errorf("failed to read %v", err)
-					}
-
-					if viper.GetBool(constants.DEBUG) {
-						log.Printf("Jira Server responded: %v\n{%q}\n", result.Status, body)
-					}
-
-					// On success, update the entries 'pushed' property.
-					if result.StatusCode == 201 {
-						db.UpdateEntryPushed(httpRequest.EntryUid)
-					} else {
-						var entry models.Entry = db.GetEntry(httpRequest.EntryUid)
-						return fmt.Errorf("for Entry[%s] Jira Server responded: %v\n{%q}.\nCheck your JIRA configuration for incorrect url, username, and/or api_key.",
-							entry.Dump(false, 0), result.Status, body)
-					}
-				}
-
-				return nil
-			})
-
-			// Was any sort of error encountered? I sure hope not.
-			if err != nil {
-				log.Fatalf("%s: %v\n", color.RedString(constants.FATAL_NORMAL_CASE), err)
-				os.Exit(1)
-			} else {
-				log.Printf("%s\n", color.GreenString("Entries pushed."))
-			}
-		} else {
-			// Nope.
-			log.Printf("%s\n", color.YellowString("Entries NOT pushed."))
-		}
+		pushEntries(db, entries, false)
 	}
 }
 

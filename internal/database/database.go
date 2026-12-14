@@ -57,9 +57,9 @@ type Database struct {
 }
 
 func New(filename string) *Database {
-	// NOTE: Make sure '_foreign_keys=on' is set or 'DELETE ON CASCADE' will not work.
-	//conn, err := sql.Open("sqlite3", filename+"?_loc=UTC&_foreign_keys=on")
-	conn, err := sql.Open("sqlite", filename+"?_loc=UTC&_foreign_keys=on")
+	// modernc.org/sqlite only understands the _pragma form. Without it foreign
+	// keys stay off and 'ON DELETE CASCADE' does nothing.
+	conn, err := sql.Open("sqlite", filename+"?_pragma=foreign_keys(1)")
 	if err != nil {
 		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 		os.Exit(1)
@@ -117,8 +117,6 @@ func (db *Database) ConvertAllEntriesToUTC() {
 		os.Exit(1)
 	}
 
-	var query strings.Builder
-
 	// Loop over all records, checking if it needs to be converted. If it does, convert it.
 	for results.Next() {
 		var entry models.Entry
@@ -132,13 +130,7 @@ func (db *Database) ConvertAllEntriesToUTC() {
 		var utc carbon.Carbon = *carbon.Parse(entry.EntryDatetime).SetTimezone(carbon.UTC)
 
 		// Update the record.
-		query.Reset()
-		query.WriteString("UPDATE entry")
-		query.WriteString(" SET")
-		query.WriteString(fmt.Sprintf(" entry_datetime = '%s'", utc.ToIso8601String()))
-		query.WriteString(fmt.Sprintf(" WHERE uid = %d;", entry.Uid))
-
-		_, err = tx.ExecContext(db.Context, query.String())
+		_, err = tx.ExecContext(db.Context, "UPDATE entry SET entry_datetime = ? WHERE uid = ?;", utc.ToIso8601String(), entry.Uid)
 		if err != nil {
 			log.Fatalf("%s: Error trying to update entries records. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 			tx.Rollback()
@@ -208,7 +200,7 @@ func (db *Database) GetDistinctUIDs(start carbon.Carbon, end carbon.Carbon, proj
 		FROM entry e
 		WHERE (e.entry_datetime BETWEEN ? AND ?) AND (? = '' OR e.project = ?)
 		ORDER BY entry_datetime;
-		`, start.ToIso8601String(), end.ToIso8601String(), project, project,
+		`, start.ToIso8601String(carbon.UTC), end.ToIso8601String(carbon.UTC), project, project,
 	)
 
 	if err != nil {
@@ -232,9 +224,7 @@ func (db *Database) GetDistinctUIDs(start carbon.Carbon, end carbon.Carbon, proj
 }
 
 func (db *Database) GetProperties(entryUid int64) []Property {
-	var s string = fmt.Sprintf("SELECT p.name, p.value FROM property p WHERE p.entry_uid = %d;", entryUid)
-
-	results, err := db.Conn.Query(s)
+	results, err := db.Conn.Query("SELECT p.name, p.value FROM property p WHERE p.entry_uid = ? ORDER BY p.rowid;", entryUid)
 	if err != nil {
 		log.Fatalf("%s: Error trying to retrieve Property records. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 		os.Exit(1)
@@ -285,9 +275,8 @@ func (db *Database) GetEntries(in string) []models.Entry {
 }
 
 func (db *Database) GetEntriesForToday(start carbon.Carbon, end carbon.Carbon) []models.Entry {
-	var s string = fmt.Sprintf("SELECT e.uid, e.project, e.note, e.entry_datetime FROM entry e WHERE e.entry_datetime between '%s' AND '%s' ORDER BY entry_datetime;", start.ToIso8601String(), end.ToIso8601String())
-
-	results, err := db.Conn.Query(s)
+	results, err := db.Conn.Query("SELECT e.uid, e.project, e.note, e.entry_datetime FROM entry e WHERE e.entry_datetime BETWEEN ? AND ? ORDER BY entry_datetime;",
+		start.ToIso8601String(carbon.UTC), end.ToIso8601String(carbon.UTC))
 	if err != nil {
 		log.Fatalf("%s: Error trying to retrieve Entry records. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 		os.Exit(1)
@@ -448,8 +437,7 @@ func (db *Database) GetCountEntries() int64 {
 }
 
 func (db *Database) GetUnpushedEntries() []models.Entry {
-	var s string = fmt.Sprintf("SELECT e.uid, e.project, e.note, e.entry_datetime FROM entry e JOIN property p on p.entry_uid = e.uid WHERE p.name = '%s' AND p.value = ''", constants.PUSHED)
-	results, err := db.Conn.Query(s)
+	results, err := db.Conn.Query("SELECT e.uid, e.project, e.note, e.entry_datetime FROM entry e JOIN property p on p.entry_uid = e.uid WHERE p.name = ? AND p.value = '' ORDER BY e.entry_datetime;", constants.PUSHED)
 	if err != nil {
 		log.Fatalf("%s: Error trying to retrieve Entry records. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 		os.Exit(1)
@@ -720,108 +708,292 @@ func (db *Database) NukeAllEntries(dryRun bool, archive bool, compress bool) int
 	return count
 }
 
+// UpdateEntry updates the entry's project, note and date/time when they are not
+// empty, and replaces its task and ticket properties when the entry has them.
 func (db *Database) UpdateEntry(entry models.Entry) {
-	var previous bool = false
-	var query strings.Builder
-
-	// Update the Entry.
-	query.WriteString("UPDATE entry")
-	query.WriteString(" SET")
+	var sets []string
+	var args []any
 
 	if entry.Project != constants.EMPTY {
-		query.WriteString(fmt.Sprintf(" project = '%s'", entry.Project))
-		previous = true
+		sets = append(sets, "project = ?")
+		args = append(args, entry.Project)
 	}
 
 	if len(entry.Note) > 0 {
-		if previous {
-			query.WriteString(", ")
-		}
-		query.WriteString(fmt.Sprintf(" note = '%s'", entry.Note))
-		previous = true
+		sets = append(sets, "note = ?")
+		args = append(args, entry.Note)
 	}
 
 	if entry.EntryDatetime != constants.EMPTY {
-		if previous {
-			query.WriteString(", ")
-		}
-		query.WriteString(fmt.Sprintf(" entry_datetime = '%s'", entry.EntryDatetime))
+		sets = append(sets, "entry_datetime = ?")
+		args = append(args, entry.EntryDatetime)
 	}
 
-	query.WriteString(fmt.Sprintf(" WHERE uid = %d;", entry.Uid))
-
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("Query[%s]\n", query.String())
-	}
-
-	// Execute the update.
-	_, err := db.Conn.ExecContext(db.Context, query.String())
+	tx, err := db.Conn.BeginTx(db.Context, nil)
 	if err != nil {
 		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 		os.Exit(1)
 	}
 
-	// Update the TASK property if one exists.
-	var task = entry.GetTasksAsString()
-	if len(task) > 0 {
-		query.Reset()
-		query.WriteString("UPDATE property")
-		query.WriteString(" SET")
-		query.WriteString(fmt.Sprintf(" value = '%s'", task))
-		query.WriteString(fmt.Sprintf(" WHERE entry_uid = %d and name = '%s';", entry.Uid, constants.TASK))
+	if len(sets) > 0 {
+		var query string = "UPDATE entry SET " + strings.Join(sets, ", ") + " WHERE uid = ?;"
+		args = append(args, entry.Uid)
 
 		if viper.GetBool(constants.DEBUG) {
-			log.Printf("Query[%s]\n", query.String())
+			log.Printf("Query[%s] Args[%v]\n", query, args)
 		}
 
-		// Execute the update.
-		_, err = db.Conn.ExecContext(db.Context, query.String())
-		if err != nil {
-			log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
-			os.Exit(1)
+		db.execOrRollback(tx, query, args...)
+	}
+
+	var tasks []string
+	for _, p := range entry.Properties {
+		if strings.EqualFold(p.Name, constants.TASK) && len(p.Value) > 0 {
+			tasks = append(tasks, p.Value)
 		}
 	}
 
-	// Update the TICKET property if one exists.
+	if len(tasks) > 0 {
+		db.execOrRollback(tx, "DELETE FROM property WHERE entry_uid = ? AND name = ?;", entry.Uid, constants.TASK)
+		for _, task := range tasks {
+			db.execOrRollback(tx, "INSERT INTO property (entry_uid, name, value) VALUES (?, ?, ?);", entry.Uid, constants.TASK, task)
+		}
+	}
+
 	var ticket = entry.GetTicketAsString()
 	if !stringUtils.IsBlank(ticket) {
-		query.Reset()
-		query.WriteString("UPDATE property")
-		query.WriteString(" SET")
-		query.WriteString(fmt.Sprintf(" value = '%s'", ticket))
-		query.WriteString(fmt.Sprintf(" WHERE entry_uid = %d and name = '%s';", entry.Uid, constants.TICKET))
+		db.setPropertyTx(tx, entry.Uid, constants.TICKET, ticket)
+	}
 
-		if viper.GetBool(constants.DEBUG) {
-			log.Printf("Query[%s]\n", query.String())
-		}
-
-		// Execute the update.
-		_, err = db.Conn.ExecContext(db.Context, query.String())
-		if err != nil {
-			log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
-			os.Exit(1)
-		}
+	err = tx.Commit()
+	if err != nil {
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
 	}
 }
 
-func (db *Database) UpdateEntryPushed(entryUid int64) {
-	var query strings.Builder
-	var now carbon.Carbon = *carbon.Now()
-
-	// Update the Entry's pushed property.
-	query.WriteString("UPDATE property")
-	query.WriteString(" SET")
-	query.WriteString(fmt.Sprintf(" value = '%s'", now.ToIso8601String(carbon.UTC)))
-	query.WriteString(fmt.Sprintf(" WHERE entry_uid = %d and name = '%s';", entryUid, constants.PUSHED))
-
-	if viper.GetBool(constants.DEBUG) {
-		log.Printf("Query[%s]\n", query.String())
-	}
-
-	// Execute the update.
-	_, err := db.Conn.ExecContext(db.Context, query.String())
+// UpdateEntryNote sets the entry's note, which may be empty.
+func (db *Database) UpdateEntryNote(entryUid int64, note string) {
+	_, err := db.Conn.ExecContext(db.Context, "UPDATE entry SET note = ? WHERE uid = ?;", note, entryUid)
 	if err != nil {
 		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
 		os.Exit(1)
 	}
+}
+
+// UpdateEntryPushed records the current UTC time as the entry's pushed value.
+func (db *Database) UpdateEntryPushed(entryUid int64) {
+	db.SetEntryProperty(entryUid, constants.PUSHED, carbon.Now().ToIso8601String(carbon.UTC))
+}
+
+// SetEntryProperty updates the named property of the entry, inserting it when
+// the entry does not have one yet.
+func (db *Database) SetEntryProperty(entryUid int64, name string, value string) {
+	tx, err := db.Conn.BeginTx(db.Context, nil)
+	if err != nil {
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+
+	db.setPropertyTx(tx, entryUid, name, value)
+
+	err = tx.Commit()
+	if err != nil {
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+}
+
+// RemoveEntryProperty deletes every property of the entry with the given name.
+func (db *Database) RemoveEntryProperty(entryUid int64, name string) {
+	_, err := db.Conn.ExecContext(db.Context, "DELETE FROM property WHERE entry_uid = ? AND name = ?;", entryUid, name)
+	if err != nil {
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+}
+
+func (db *Database) setPropertyTx(tx *sql.Tx, entryUid int64, name string, value string) {
+	result := db.execOrRollback(tx, "UPDATE property SET value = ? WHERE entry_uid = ? AND name = ?;", value, entryUid, name)
+
+	affected, err := result.RowsAffected()
+	if err == nil && affected == 0 {
+		db.execOrRollback(tx, "INSERT INTO property (entry_uid, name, value) VALUES (?, ?, ?);", entryUid, name, value)
+	}
+}
+
+func (db *Database) execOrRollback(tx *sql.Tx, query string, args ...any) sql.Result {
+	result, err := tx.ExecContext(db.Context, query, args...)
+	if err != nil {
+		_ = tx.Rollback()
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+
+	return result
+}
+
+// DeleteEntry deletes the entry and all of its properties.
+func (db *Database) DeleteEntry(entryUid int64) {
+	tx, err := db.Conn.BeginTx(db.Context, nil)
+	if err != nil {
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+
+	db.execOrRollback(tx, "DELETE FROM property WHERE entry_uid = ?;", entryUid)
+	db.execOrRollback(tx, "DELETE FROM entry WHERE uid = ?;", entryUid)
+
+	err = tx.Commit()
+	if err != nil {
+		log.Fatalf("%s: %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+}
+
+// GetEntriesBetween returns every entry, with its properties, whose date/time
+// falls between start and end inclusive, ordered by date/time.
+func (db *Database) GetEntriesBetween(start carbon.Carbon, end carbon.Carbon) []models.Entry {
+	return db.GetEntriesForToday(start, end)
+}
+
+// GetNextEntryUid returns the uid of the first entry recorded after the given
+// UTC ISO8601 date/time.
+func (db *Database) GetNextEntryUid(entryDatetime string) (int64, bool) {
+	var uid int64
+	err := db.Conn.QueryRowContext(db.Context,
+		"SELECT e.uid FROM entry e WHERE e.entry_datetime > ? ORDER BY e.entry_datetime LIMIT 1;", entryDatetime).Scan(&uid)
+	if err == sql.ErrNoRows {
+		return constants.UNKNOWN_UID, false
+	}
+	if err != nil {
+		log.Fatalf("%s: Error trying to retrieve the next entry. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+
+	return uid, true
+}
+
+// GetDistinctProjectTasks returns every distinct project+task combination that
+// has been recorded, excluding hello and break entries.
+func (db *Database) GetDistinctProjectTasks() []string {
+	results, err := db.Conn.QueryContext(db.Context, `
+		SELECT e.uid, e.project, COALESCE(p.value, '')
+		FROM entry e
+		LEFT JOIN property p ON p.entry_uid = e.uid AND p.name = ?
+		WHERE e.project NOT IN (?, ?)
+		ORDER BY e.uid, p.rowid;`, constants.TASK, constants.HELLO, constants.BREAK)
+	if err != nil {
+		log.Fatalf("%s: Error trying to retrieve project+task values. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+	defer results.Close()
+
+	var order []int64
+	var byUid = map[int64]string{}
+	for results.Next() {
+		var uid int64
+		var project, task string
+		if err := results.Scan(&uid, &project, &task); err != nil {
+			log.Fatalf("%s: Error trying to scan project+task values. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+			os.Exit(1)
+		}
+
+		value, found := byUid[uid]
+		if !found {
+			order = append(order, uid)
+			value = project
+		}
+
+		if len(task) > 0 {
+			value += constants.TASK_DELIMITER + task
+		}
+		byUid[uid] = value
+	}
+
+	var seen = map[string]bool{}
+	var distinct []string
+	for _, uid := range order {
+		if !seen[byUid[uid]] {
+			seen[byUid[uid]] = true
+			distinct = append(distinct, byUid[uid])
+		}
+	}
+
+	return distinct
+}
+
+// GetDistinctPropertyValues returns the distinct non-empty values recorded for
+// the named property.
+func (db *Database) GetDistinctPropertyValues(name string) []string {
+	results, err := db.Conn.QueryContext(db.Context,
+		"SELECT DISTINCT p.value FROM property p WHERE p.name = ? AND p.value <> '' ORDER BY p.value;", name)
+	if err != nil {
+		log.Fatalf("%s: Error trying to retrieve property values. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+	defer results.Close()
+
+	var values []string
+	for results.Next() {
+		var value string
+		if err := results.Scan(&value); err != nil {
+			log.Fatalf("%s: Error trying to scan property values. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+			os.Exit(1)
+		}
+		values = append(values, value)
+	}
+
+	return values
+}
+
+// GetDistinctProjects returns every distinct project, excluding hello and break.
+func (db *Database) GetDistinctProjects() []string {
+	results, err := db.Conn.QueryContext(db.Context,
+		"SELECT DISTINCT e.project FROM entry e WHERE e.project NOT IN (?, ?) ORDER BY e.project;", constants.HELLO, constants.BREAK)
+	if err != nil {
+		log.Fatalf("%s: Error trying to retrieve projects. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+	defer results.Close()
+
+	var values []string
+	for results.Next() {
+		var value string
+		if err := results.Scan(&value); err != nil {
+			log.Fatalf("%s: Error trying to scan projects. %s\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+			os.Exit(1)
+		}
+		values = append(values, value)
+	}
+
+	return values
+}
+
+// CountOrphanedProperties returns the number of property rows whose entry no
+// longer exists.
+func (db *Database) CountOrphanedProperties() int64 {
+	var count int64
+	err := db.Conn.QueryRowContext(db.Context,
+		"SELECT COUNT(*) FROM property WHERE entry_uid NOT IN (SELECT uid FROM entry);").Scan(&count)
+	if err != nil {
+		log.Fatalf("%s: Error trying to count orphaned properties. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+
+	return count
+}
+
+// DeleteOrphanedProperties deletes the property rows whose entry no longer
+// exists and returns how many were deleted.
+func (db *Database) DeleteOrphanedProperties() int64 {
+	result, err := db.Conn.ExecContext(db.Context,
+		"DELETE FROM property WHERE entry_uid NOT IN (SELECT uid FROM entry);")
+	if err != nil {
+		log.Fatalf("%s: Error trying to delete orphaned properties. %s.\n", color.RedString(constants.FATAL_NORMAL_CASE), err.Error())
+		os.Exit(1)
+	}
+
+	count, _ := result.RowsAffected()
+	return count
 }

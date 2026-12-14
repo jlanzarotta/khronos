@@ -104,6 +104,8 @@ func runStretch(cmd *cobra.Command, _ []string) {
 		db.UpdateEntry(e)
 
 		log.Printf("%s\n", color.GreenString("Last entry was stretched."))
+
+		reviewPushedChanges(db, []int64{entry.Uid})
 	} else {
 		log.Printf("%s\n", color.YellowString("Last entry was NOT stretched."))
 	}
